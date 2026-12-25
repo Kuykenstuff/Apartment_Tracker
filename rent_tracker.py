@@ -1,4 +1,5 @@
 from datetime import datetime
+from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 import os
 import re
@@ -55,8 +56,6 @@ def fetch_listings(url):
     page_text = page.locator("body").inner_text()
     browser.close()
 
-  # Matches blocks like:
-  # A1 ... 1 Bed  1 Bath  777 Sq. Ft.  From $1,104 /mo
   pattern = re.compile(
       r"\b([A-E]\d[A-Z]?)\b[\s\S]{0,80}?"
       r"(Studio|\d+\s*Bed)\s+"
@@ -130,36 +129,107 @@ def get_price_history(unit_name):
   if not rows:
     return None, []
 
-  first_seen = rows[0][1][:10]  # YYYY-MM-DD
+  first_seen = rows[0][1][:10]
   transitions = []
   for price, scraped_at in rows:
     date_str = scraped_at[:10]
-    # Only record when the price differs from the previous distinct price
     if not transitions or transitions[-1][1] != price:
       transitions.append((date_str, price))
 
   return first_seen, transitions
 
 
-def format_history_line(unit_name):
-  first_seen, transitions = get_price_history(unit_name)
-  if not first_seen:
-    return "   First seen: Unknown"
-  history_str = " -> ".join(
-      f"${price:,.0f} ({date_str})" for date_str, price in transitions
-  )
-  return f"   First seen: {first_seen} | History: {history_str}"
+def build_email_html(timestamp, changes, current):
+  """Builds a clean, responsive HTML email with styled tables."""
+  # Build rows for the "Changes" table
+  change_rows = ""
+  for status, name, details, summary, color in changes:
+    change_rows += f"""
+        <tr>
+            <td style="padding: 8px 12px; border-bottom: 1px solid #e5e7eb; font-weight: bold; color: {color};">{status}</td>
+            <td style="padding: 8px 12px; border-bottom: 1px solid #e5e7eb; font-weight: 600;">{name}</td>
+            <td style="padding: 8px 12px; border-bottom: 1px solid #e5e7eb; color: #4b5563;">{details}</td>
+            <td style="padding: 8px 12px; border-bottom: 1px solid #e5e7eb;">{summary}</td>
+        </tr>"""
+
+  # Build rows for the "Current Available Listings" table
+  listing_rows = ""
+  for idx, (name, (price, details)) in enumerate(sorted(current.items())):
+    bg = "#f9fafb" if idx % 2 == 1 else "#ffffff"
+    first_seen, transitions = get_price_history(name)
+    history_str = (
+        " &rarr; ".join(
+            f"${p:,.0f} <span style='color:#6b7280;'>({d})</span>"
+            for d, p in transitions
+        )
+        if transitions
+        else "N/A"
+    )
+
+    listing_rows += f"""
+        <tr style="background-color: {bg};">
+            <td style="padding: 10px 12px; border-bottom: 1px solid #e5e7eb; font-weight: 600; vertical-align: top;">{name}</td>
+            <td style="padding: 10px 12px; border-bottom: 1px solid #e5e7eb; color: #374151; vertical-align: top;">{details}</td>
+            <td style="padding: 10px 12px; border-bottom: 1px solid #e5e7eb; font-weight: 600; white-space: nowrap; vertical-align: top;">${price:,.0f}/mo</td>
+            <td style="padding: 10px 12px; border-bottom: 1px solid #e5e7eb; color: #4b5563; white-space: nowrap; vertical-align: top;">{first_seen or 'Unknown'}</td>
+            <td style="padding: 10px 12px; border-bottom: 1px solid #e5e7eb; font-size: 13px; color: #374151; vertical-align: top;">{history_str}</td>
+        </tr>"""
+
+  return f"""
+    <html>
+      <body style="font-family: Arial, Helvetica, sans-serif; color: #111827; line-height: 1.5; max-width: 820px; margin: 0 auto; padding: 16px;">
+        <h2 style="margin-bottom: 4px; color: #1f2937;">Bell Tower Flats Rent Alert</h2>
+        <p style="margin-top: 0; font-size: 13px; color: #6b7280;">
+          Checked: {timestamp} UTC &bull; <a href="{TARGET_URL}" style="color: #2563eb; text-decoration: none;">View Floor Plans</a>
+        </p>
+
+        <h3 style="margin-top: 24px; margin-bottom: 8px; color: #1f2937;">Changes Since Last Email</h3>
+        <table style="width: 100%; border-collapse: collapse; font-size: 14px; border: 1px solid #e5e7eb;">
+          <thead>
+            <tr style="background-color: #1f2937; color: #ffffff; text-align: left;">
+              <th style="padding: 8px 12px;">Status</th>
+              <th style="padding: 8px 12px;">Plan</th>
+              <th style="padding: 8px 12px;">Details</th>
+              <th style="padding: 8px 12px;">Price Update</th>
+            </tr>
+          </thead>
+          <tbody>
+            {change_rows}
+          </tbody>
+        </table>
+
+        <h3 style="margin-top: 28px; margin-bottom: 8px; color: #1f2937;">Current Available Listings &amp; Price History</h3>
+        <table style="width: 100%; border-collapse: collapse; font-size: 14px; border: 1px solid #e5e7eb;">
+          <thead>
+            <tr style="background-color: #1f2937; color: #ffffff; text-align: left;">
+              <th style="padding: 10px 12px;">Plan</th>
+              <th style="padding: 10px 12px;">Details</th>
+              <th style="padding: 10px 12px;">Current Rent</th>
+              <th style="padding: 10px 12px;">First Seen</th>
+              <th style="padding: 10px 12px;">Price History</th>
+            </tr>
+          </thead>
+          <tbody>
+            {listing_rows}
+          </tbody>
+        </table>
+      </body>
+    </html>
+    """
 
 
-def send_email(subject, body):
+def send_email(subject, plain_body, html_body):
   recipients = [
       email.strip() for email in EMAIL_RECEIVER.split(",") if email.strip()
   ]
 
-  msg = MIMEText(body)
+  msg = MIMEMultipart("alternative")
   msg["Subject"] = subject
   msg["From"] = EMAIL_SENDER
   msg["To"] = ", ".join(recipients)
+
+  msg.attach(MIMEText(plain_body, "plain"))
+  msg.attach(MIMEText(html_body, "html"))
 
   with smtplib.SMTP(SMTP_SERVER, SMTP_PORT) as server:
     server.starttls()
@@ -180,35 +250,51 @@ def check_once():
   previous = get_last_emailed_snapshot()
 
   changes = []
+  plain_changes = []
+
   for name, (price, details) in sorted(current.items()):
-    spec = f" ({details})" if details else ""
     if name not in previous:
-      changes.append(f"NEW: {name}{spec} — ${price:,.0f}/mo")
+      changes.append(("NEW", name, details, f"${price:,.0f}/mo", "#2563eb"))
+      plain_changes.append(f"NEW: {name} ({details}) — ${price:,.0f}/mo")
     else:
       old_price, _ = previous[name]
       if price != old_price:
         diff = price - old_price
-        direction = "DROPPED" if diff < 0 else "INCREASED"
-        changes.append(
-            f"{direction}: {name}{spec} — ${old_price:,.0f} -> ${price:,.0f}"
-            f" ({diff:+,.0f})"
+        if diff < 0:
+          status, color = "DROPPED", "#15803d"
+        else:
+          status, color = "INCREASED", "#b91c1c"
+        summary = f"${old_price:,.0f} &rarr; ${price:,.0f} ({diff:+,.0f})"
+        changes.append((status, name, details, summary, color))
+        plain_changes.append(
+            f"{status}: {name} ({details}) — ${old_price:,.0f} ->"
+            f" ${price:,.0f} ({diff:+,.0f})"
         )
 
   for name, (old_price, old_details) in sorted(previous.items()):
     if name not in current:
-      spec = f" ({old_details})" if old_details else ""
-      changes.append(f"REMOVED: {name}{spec} (was ${old_price:,.0f}/mo)")
+      changes.append((
+          "REMOVED",
+          name,
+          old_details,
+          f"Was ${old_price:,.0f}/mo",
+          "#6b7280",
+      ))
+      plain_changes.append(
+          f"REMOVED: {name} ({old_details}) (was ${old_price:,.0f}/mo)"
+      )
 
   if changes:
-    report = f"Bell Tower Flats Rent Alert ({timestamp} UTC)\n"
-    report += f"Source: {TARGET_URL}\n\n"
-    report += "CHANGES SINCE LAST EMAIL:\n" + "\n".join(changes)
-    report += "\n\nCURRENT AVAILABLE LISTINGS & PRICE HISTORY:\n"
+    plain_body = f"Bell Tower Flats Rent Alert ({timestamp} UTC)\n{TARGET_URL}\n\n"
+    plain_body += "CHANGES:\n" + "\n".join(plain_changes) + "\n\n"
+    plain_body += "CURRENT AVAILABLE LISTINGS:\n"
     for name, (price, details) in sorted(current.items()):
-      report += f"• {name} ({details}): ${price:,.0f}/mo\n"
-      report += format_history_line(name) + "\n\n"
+      plain_body += f"• {name} ({details}): ${price:,.0f}/mo\n"
 
-    send_email(f"Rent Change Alert ({len(changes)} update(s))", report)
+    html_body = build_email_html(timestamp, changes, current)
+    send_email(
+        f"Rent Change Alert ({len(changes)} update(s))", plain_body, html_body
+    )
     update_last_emailed_snapshot(current)
     print(f"[{timestamp}] Email sent with {len(changes)} change(s).")
   else:
