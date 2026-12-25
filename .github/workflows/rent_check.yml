@@ -1,0 +1,41 @@
+name: Hourly Rent Check
+
+on:
+  schedule:
+    - cron: '0 * * * *'  # Runs at the top of every hour (UTC)
+  workflow_dispatch:     # Lets you trigger a test run manually
+
+permissions:
+  contents: write        # Needed to save rent_history.db back to the repo
+
+jobs:
+  check-rent:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Playwright and Chromium
+        run: |
+          pip install playwright
+          playwright install --with-deps chromium
+
+      - name: Run rent tracker
+        env:
+          EMAIL_SENDER: ${{ secrets.EMAIL_SENDER }}
+          EMAIL_APP_PASSWORD: ${{ secrets.EMAIL_APP_PASSWORD }}
+          EMAIL_RECEIVER: ${{ secrets.EMAIL_RECEIVER }}
+        run: python rent_tracker.py
+
+      - name: Commit updated database
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add rent_history.db
+          git diff --staged --quiet || git commit -m "Update rent_history.db"
+          git push
