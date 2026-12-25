@@ -25,6 +25,7 @@ def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 unit_name TEXT NOT NULL,
                 price REAL NOT NULL,
+                details TEXT,
                 scraped_at TEXT NOT NULL
             )
         """)
@@ -32,13 +33,21 @@ def init_db():
     conn.execute("""
             CREATE TABLE IF NOT EXISTS last_emailed (
                 unit_name TEXT PRIMARY KEY,
-                price REAL NOT NULL
+                price REAL NOT NULL,
+                details TEXT
             )
         """)
+    # Safely add 'details' column if upgrading from an older rent_history.db
+    for table in ("listings_log", "last_emailed"):
+      cols = [
+          row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+      ]
+      if "details" not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN details TEXT")
 
 
 def fetch_listings(url):
-  """Loads belltowerflats.com/floor-plans/ and parses floor plan prices with regex."""
+  """Loads belltowerflats.com/floor-plans/ and parses floor plan prices and specs."""
   with sync_playwright() as p:
     browser = p.chromium.launch(headless=True)
     page = browser.new_page()
@@ -46,34 +55,49 @@ def fetch_listings(url):
     page_text = page.locator("body").inner_text()
     browser.close()
 
-  # Matches blocks like: A1 ... 1 Unit Available ... From $1,104 /mo
+  # Matches blocks like:
+  # A1 ... 1 Bed  1 Bath  777 Sq. Ft.  From $1,104 /mo
   pattern = re.compile(
-      r"\b([A-E]\d[A-Z]?)\b[\s\S]{0,120}?From\s+\$([\d,]+)\s*/mo",
+      r"\b([A-E]\d[A-Z]?)\b[\s\S]{0,80}?"
+      r"(Studio|\d+\s*Bed)\s+"
+      r"(\d+\s*Bath)\s+"
+      r"([\d,]+\s*Sq\.?\s*Ft\.?)[\s\S]{0,60}?"
+      r"From\s+\$([\d,]+)\s*/mo",
       re.IGNORECASE,
   )
 
   listings = {}
   for match in pattern.finditer(page_text):
     plan_name = match.group(1).upper()
-    price = float(match.group(2).replace(",", ""))
+    beds = match.group(2).strip()
+    baths = match.group(3).strip()
+    sqft = match.group(4).strip()
+    price = float(match.group(5).replace(",", ""))
+    details = f"{beds}, {baths}, {sqft}"
+
     if plan_name not in listings:
-      listings[plan_name] = price
+      listings[plan_name] = (price, details)
 
   return listings
 
 
 def get_last_emailed_snapshot():
   with sqlite3.connect(DB_PATH) as conn:
-    rows = conn.execute("SELECT unit_name, price FROM last_emailed").fetchall()
-  return dict(rows)
+    rows = conn.execute(
+        "SELECT unit_name, price, details FROM last_emailed"
+    ).fetchall()
+  return {name: (price, details or "") for name, price, details in rows}
 
 
 def update_last_emailed_snapshot(current_dict):
   with sqlite3.connect(DB_PATH) as conn:
     conn.execute("DELETE FROM last_emailed")
     conn.executemany(
-        "INSERT INTO last_emailed (unit_name, price) VALUES (?, ?)",
-        current_dict.items(),
+        "INSERT INTO last_emailed (unit_name, price, details) VALUES (?, ?, ?)",
+        [
+            (name, price, details)
+            for name, (price, details) in current_dict.items()
+        ],
     )
 
 
@@ -81,9 +105,12 @@ def log_listings(current_dict):
   now = datetime.now().isoformat(timespec="seconds")
   with sqlite3.connect(DB_PATH) as conn:
     conn.executemany(
-        "INSERT INTO listings_log (unit_name, price, scraped_at) VALUES (?, ?,"
-        " ?)",
-        [(name, price, now) for name, price in current_dict.items()],
+        "INSERT INTO listings_log (unit_name, price, details, scraped_at)"
+        " VALUES (?, ?, ?, ?)",
+        [
+            (name, price, details, now)
+            for name, (price, details) in current_dict.items()
+        ],
     )
 
 
@@ -112,20 +139,24 @@ def check_once():
   previous = get_last_emailed_snapshot()
 
   changes = []
-  for name, price in sorted(current.items()):
+  for name, (price, details) in sorted(current.items()):
+    spec = f" ({details})" if details else ""
     if name not in previous:
-      changes.append(f"NEW: {name} — ${price:,.0f}/mo")
-    elif price != previous[name]:
-      diff = price - previous[name]
-      direction = "DROPPED" if diff < 0 else "INCREASED"
-      changes.append(
-          f"{direction}: {name} — ${previous[name]:,.0f} -> ${price:,.0f}"
-          f" ({diff:+,.0f})"
-      )
+      changes.append(f"NEW: {name}{spec} — ${price:,.0f}/mo")
+    else:
+      old_price, _ = previous[name]
+      if price != old_price:
+        diff = price - old_price
+        direction = "DROPPED" if diff < 0 else "INCREASED"
+        changes.append(
+            f"{direction}: {name}{spec} — ${old_price:,.0f} -> ${price:,.0f}"
+            f" ({diff:+,.0f})"
+        )
 
-  for name, old_price in sorted(previous.items()):
+  for name, (old_price, old_details) in sorted(previous.items()):
     if name not in current:
-      changes.append(f"REMOVED: {name} (was ${old_price:,.0f}/mo)")
+      spec = f" ({old_details})" if old_details else ""
+      changes.append(f"REMOVED: {name}{spec} (was ${old_price:,.0f}/mo)")
 
   if changes:
     report = f"Bell Tower Flats Rent Alert ({timestamp} UTC)\n"
@@ -133,7 +164,8 @@ def check_once():
     report += "CHANGES SINCE LAST EMAIL:\n" + "\n".join(changes)
     report += "\n\nCURRENT AVAILABLE LISTINGS:\n"
     report += "\n".join(
-        f"• {name}: ${price:,.0f}/mo" for name, price in sorted(current.items())
+        f"• {name} ({details}): ${price:,.0f}/mo"
+        for name, (price, details) in sorted(current.items())
     )
 
     send_email(f"Rent Change Alert ({len(changes)} update(s))", report)
