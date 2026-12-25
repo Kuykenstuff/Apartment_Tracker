@@ -114,6 +114,43 @@ def log_listings(current_dict):
     )
 
 
+def get_price_history(unit_name):
+  """Returns (first_seen_date, list of (date, price) transitions) for a unit."""
+  with sqlite3.connect(DB_PATH) as conn:
+    rows = conn.execute(
+        """
+            SELECT price, scraped_at
+            FROM listings_log
+            WHERE unit_name = ?
+            ORDER BY id ASC
+            """,
+        (unit_name,),
+    ).fetchall()
+
+  if not rows:
+    return None, []
+
+  first_seen = rows[0][1][:10]  # YYYY-MM-DD
+  transitions = []
+  for price, scraped_at in rows:
+    date_str = scraped_at[:10]
+    # Only record when the price differs from the previous distinct price
+    if not transitions or transitions[-1][1] != price:
+      transitions.append((date_str, price))
+
+  return first_seen, transitions
+
+
+def format_history_line(unit_name):
+  first_seen, transitions = get_price_history(unit_name)
+  if not first_seen:
+    return "   First seen: Unknown"
+  history_str = " -> ".join(
+      f"${price:,.0f} ({date_str})" for date_str, price in transitions
+  )
+  return f"   First seen: {first_seen} | History: {history_str}"
+
+
 def send_email(subject, body):
   msg = MIMEText(body)
   msg["Subject"] = subject
@@ -162,11 +199,10 @@ def check_once():
     report = f"Bell Tower Flats Rent Alert ({timestamp} UTC)\n"
     report += f"Source: {TARGET_URL}\n\n"
     report += "CHANGES SINCE LAST EMAIL:\n" + "\n".join(changes)
-    report += "\n\nCURRENT AVAILABLE LISTINGS:\n"
-    report += "\n".join(
-        f"• {name} ({details}): ${price:,.0f}/mo"
-        for name, (price, details) in sorted(current.items())
-    )
+    report += "\n\nCURRENT AVAILABLE LISTINGS & PRICE HISTORY:\n"
+    for name, (price, details) in sorted(current.items()):
+      report += f"• {name} ({details}): ${price:,.0f}/mo\n"
+      report += format_history_line(name) + "\n\n"
 
     send_email(f"Rent Change Alert ({len(changes)} update(s))", report)
     update_last_emailed_snapshot(current)
