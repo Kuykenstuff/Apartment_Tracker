@@ -152,15 +152,19 @@ def format_history_line(unit_name):
 
 
 def send_email(subject, body):
+  recipients = [
+      email.strip() for email in EMAIL_RECEIVER.split(",") if email.strip()
+  ]
+
   msg = MIMEText(body)
   msg["Subject"] = subject
   msg["From"] = EMAIL_SENDER
-  msg["To"] = EMAIL_RECEIVER
+  msg["To"] = ", ".join(recipients)
 
   with smtplib.SMTP(SMTP_SERVER, SMTP_PORT) as server:
     server.starttls()
     server.login(EMAIL_SENDER, EMAIL_APP_PASSWORD)
-    server.send_message(msg)
+    server.send_message(msg, to_addrs=recipients)
 
 
 def check_once():
